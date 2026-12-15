@@ -229,11 +229,24 @@ static int g_screenOn = 1;
 static int ScreenLevel(void) { return g_screenOn ? g_brightness : 0; }
 
 /* Returns 1 when the cooler answered the hello (it is booted and listening). */
+static int g_helloStuck;              /* last hello couldn't be sent (USB link jammed) */
+
 static int Handshake(void)
 {
     char reply[1100];
     unsigned char fill[250];
-    SendCmd(0x01, 1, 0xC5, 0xD3);  ReadReply(reply, sizeof reply);
+    {   /* hello with a short send limit: a jammed USB link can't even take it */
+        COMMTIMEOUTS to, quick;
+        int sent;
+        GetCommTimeouts(g_port, &to);
+        quick = to; quick.WriteTotalTimeoutConstant = 2000;
+        SetCommTimeouts(g_port, &quick);
+        sent = SendCmd(0x01, 1, 0xC5, 0xD3);
+        SetCommTimeouts(g_port, &to);
+        g_helloStuck = !sent;
+        if (!sent) { Log("Hello: could not be sent"); return 0; }
+    }
+    ReadReply(reply, sizeof reply);
     Log("Hello: %s", reply[0] ? reply : "(no answer)");
     if (!strstr(reply, "chs")) return 0;
     SendCmd(0x79, 1, -1, -1);      Sleep(200);
@@ -1160,19 +1173,24 @@ static void Nap(DWORD ms)
 /* ======================================================================== */
 static int g_playing, g_overlayFresh;
 
+/* Why the last Connect failed: 1 = not found, 2 = can't open, 3 = no answer. */
+static int   g_lastFail;
+static DWORD g_openErr;
+
 static int Connect(void)
 {
     char com[32];
-    static int lastFail;
-    if (!FindPort(com, sizeof com)) { if (lastFail != 1) Log("Cooler not found in the registry"); lastFail = 1; return 0; }
+    int lastFail = g_lastFail;
+    if (!FindPort(com, sizeof com)) { if (lastFail != 1) Log("Cooler not found in the registry"); g_lastFail = 1; return 0; }
     if (!OpenPort(com)) {
-        if (lastFail != 2) Log("Cannot open %s (cooler still starting, or another program has it)", com);
-        lastFail = 2; return 0;
+        g_openErr = GetLastError();
+        if (lastFail != 2) Log("Cannot open %s (error %lu: cooler still starting, or another program has it)", com, g_openErr);
+        g_lastFail = 2; return 0;
     }
     /* After a power-on the port appears before the cooler's software is up: only go on
        once it answers the hello. */
-    if (!Handshake()) { if (lastFail != 3) Log("Cooler on %s does not answer yet", com); lastFail = 3; return 0; }
-    lastFail = 0;
+    if (!Handshake()) { if (lastFail != 3) Log("Cooler on %s does not answer yet", com); g_lastFail = 3; return 0; }
+    g_lastFail = 0;
     Log("Connected on %s", com);
 
     g_video[0] = 0;
@@ -1976,6 +1994,47 @@ static void DoUpload(void)
 }
 
 /* ======================================================================== */
+/* Self-repair: the cooler's USB link can jam (Windows then calls the port   */
+/* "not functioning", or it stays silent). Restarting the USB device in      */
+/* Windows clears it, like: pnputil /restart-device "USB\VID_1D6B&PID_0121..." */
+/* ======================================================================== */
+static void RestartCooler(void)
+{
+    HKEY usb, dev;
+    char devName[256], instName[256];
+    char ids[8][560];
+    int nids = 0, pass, k;
+    DWORD i, j, n;
+    wchar_t sys[MAX_PATH];
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\USB", 0, KEY_READ, &usb) != ERROR_SUCCESS)
+        return;
+    /* The interface (…&MI_00) first, then the device itself, as tested by hand. */
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; nids < 8; i++) {
+            n = sizeof devName;
+            if (RegEnumKeyExA(usb, i, devName, &n, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+            if (_strnicmp(devName, "VID_1D6B&PID_0121", 17) != 0) continue;
+            if ((strstr(devName, "&MI_") != NULL) != (pass == 0)) continue;
+            if (RegOpenKeyExA(usb, devName, 0, KEY_READ, &dev) != ERROR_SUCCESS) continue;
+            for (j = 0; nids < 8; j++) {
+                n = sizeof instName;
+                if (RegEnumKeyExA(dev, j, instName, &n, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+                snprintf(ids[nids++], sizeof ids[0], "USB\\%s\\%s", devName, instName);
+            }
+            RegCloseKey(dev);
+        }
+    RegCloseKey(usb);
+    GetSystemDirectoryW(sys, MAX_PATH);
+    for (k = 0; k < nids && !g_quit; k++) {
+        wchar_t cmd[1024];
+        DWORD code = 1;
+        swprintf(cmd, 1024, L"\"%ls\\pnputil.exe\" /restart-device \"%hs\"", sys, ids[k]);
+        if (!RunHidden(cmd, &code)) code = (DWORD)-1;
+        Log("Restart USB device %s: %s (%ld)", ids[k], code == 0 ? "done" : "failed", (long)code);
+    }
+}
+
+/* ======================================================================== */
 /* The cooler worker thread                                                  */
 /* ======================================================================== */
 static DWORD WINAPI Worker(LPVOID unused)
@@ -2018,7 +2077,33 @@ static DWORD WINAPI Worker(LPVOID unused)
             continue;
         }
         if (g_reconnect) { InterlockedExchange(&g_reconnect, 0); ClosePort(); }
-        if (g_port == INVALID_HANDLE_VALUE && !Connect()) { ClosePort(); Nap(3000); continue; }
+        if (g_port == INVALID_HANDLE_VALUE) {
+            /* Found but jammed: Windows says "not functioning" (error 31), the hello
+               can't even be sent, or it stays silent for 15 s. Then restart its USB
+               device, at most every 2 minutes. */
+            static DWORD failSince, lastRepair;
+            if (!Connect()) {
+                DWORD now = GetTickCount();
+                ClosePort();
+                if (g_lastFail == 1) failSince = 0;
+                else {
+                    if (!failSince) failSince = now;
+                    if ((now - failSince > 15000 || (g_lastFail == 2 && g_openErr == ERROR_GEN_FAILURE) ||
+                         (g_lastFail == 3 && g_helloStuck)) &&
+                        (!lastRepair || now - lastRepair > 120000)) {
+                        Log("Cooler stuck (%s), restarting its USB device",
+                            g_lastFail == 2 ? "port not working" : g_helloStuck ? "hello not sent" : "no answer");
+                        RestartCooler();
+                        lastRepair = GetTickCount(); failSince = 0;
+                        Nap(3000);
+                        continue;
+                    }
+                }
+                Nap(3000);
+                continue;
+            }
+            failSince = 0;
+        }
         if (g_brightPending) {
             InterlockedExchange(&g_brightPending, 0);
             SendCmd(0x7B, 1, ScreenLevel(), -1);
