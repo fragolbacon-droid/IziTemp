@@ -39,9 +39,9 @@ No kernel driver is installed or used.
 
 ### Uploading pictures and videos
 
-Uploads are converted to the format the screen plays (480 × 480 H.264 MP4) with **ffmpeg**. IziTemp uses the `ffmpeg.exe` that comes with SPACE LCD Software if it is installed; otherwise put an `ffmpeg.exe` next to `IziTemp.exe` (download it from the official site, ffmpeg.org).
+Uploads are converted to the format the screen plays (480 × 480 H.264 MP4) by Windows itself: pictures and GIFs through its image decoder (WIC), videos and the encoding through Media Foundation. Nothing else to install. Anything Windows can open works: PNG, JPG, BMP, GIF, WebP and HEIC (with their free Microsoft Store extensions where needed), MP4, MOV, WMV, AVI.
 
-Still pictures become a 5-second loop; short animations are repeated to at least 5 seconds; videos are cut at 60 seconds. Animated WebP is not supported by ffmpeg — use the GIF or MP4 version.
+Still pictures become a 5-second loop; short animations are repeated to at least 5 seconds; videos are cut at 60 seconds. Animated WebP is not supported by Windows — use the GIF or MP4 version.
 
 ## Settings
 
@@ -59,7 +59,7 @@ With [w64devkit](https://github.com/skeeto/w64devkit):
 
 ```
 windres izitemp.rc -O coff -o izitemp.res.o
-gcc -O2 -s -mwindows -o IziTemp.exe izitemp.c izitemp.res.o -lole32 -loleaut32 -lwbemuuid -lgdi32 -ladvapi32 -lshell32 -lcomdlg32 -lpdh -lcomctl32 -lm
+gcc -O2 -s -mwindows -o IziTemp.exe izitemp.c izitemp.res.o -lole32 -loleaut32 -lwbemuuid -lgdi32 -ladvapi32 -lshell32 -lcomdlg32 -lpdh -lcomctl32 -lmfplat -lmfreadwrite -lm
 ```
 
 ## The screen's protocol (short version)

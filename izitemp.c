@@ -8,7 +8,10 @@
 
    Build (w64devkit):
      windres izitemp.rc -O coff -o izitemp.res.o
-     gcc -O2 -s -mwindows -o IziTemp.exe izitemp.c izitemp.res.o -lole32 -loleaut32 -lwbemuuid -lgdi32 -ladvapi32 -lshell32 -lcomdlg32 -lpdh -lcomctl32 -lm
+     gcc -O2 -s -mwindows -o IziTemp.exe izitemp.c izitemp.res.o -lole32 -loleaut32 -lwbemuuid -lgdi32 -ladvapi32 -lshell32 -lcomdlg32 -lpdh -lcomctl32 -lmfplat -lmfreadwrite -lm
+
+   Uploads are converted with Windows itself (WIC for pictures and GIFs, Media Foundation
+   for videos and the H.264 encoder), so no ffmpeg is needed.
 */
 
 #define COBJMACROS
@@ -22,6 +25,10 @@
 #include <commdlg.h>
 #include <pdh.h>
 #include <commctrl.h>
+#include <wincodec.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 
 #include <stdarg.h>
 
@@ -1086,11 +1093,24 @@ static int VideoNeedsReupload(void)
     return (GetPrivateProfileIntW(L"Turned", key, 0, g_ini) != 0) != ((g_rotation & 1) != 0);
 }
 
+/* Last upload's measurement, kept in memory so the reconnect right after it doesn't
+   depend on Windows having written the ini yet. */
+static char g_lastName[80];
+static int  g_lastBright = -1;
+
+static int CurrentBrightness(void)
+{
+    const char *n = strrchr(g_video, '/');
+    n = n ? n + 1 : g_video;
+    if (g_lastName[0] && !strcmp(n, g_lastName)) return g_lastBright;
+    return VideoBrightness(g_video);
+}
+
 static void UpdateTextColor(void)
 {
     if (g_textMode == 1) g_textDark = 0;
     else if (g_textMode == 2) g_textDark = 1;
-    else g_textDark = g_video[0] && VideoBrightness(g_video) > 150;
+    else g_textDark = g_video[0] && CurrentBrightness() > 150;
 }
 
 /* ======================================================================== */
@@ -1176,7 +1196,8 @@ static int Connect(void)
         if (g_video[0] && StartVideo()) {
             g_playing = 1;
             UpdateTextColor();
-            Log("Text colour: %s", g_textDark ? "black" : "white");
+            Log("Text colour: %s (brightness %d, mode %d)", g_textDark ? "black" : "white",
+                CurrentBrightness(), g_textMode);
             Render(ReadCpuTemp(), ReadGpuTemp());
             if (!SendOverlayFull()) { Log("Overlay failed"); return 0; }
             g_overlayFresh = 1;
@@ -1192,26 +1213,6 @@ static int Connect(void)
     if (!SendFull()) { Log("Picture failed"); return 0; }
     Log("Showing black background with temperatures");
     return 1;
-}
-
-/* ======================================================================== */
-/* Upload: convert with ffmpeg, then send the MP4 to the cooler's card       */
-/* ======================================================================== */
-static int FindFfmpeg(wchar_t *out)
-{
-    static const wchar_t *space =
-        L"C:\\Program Files (x86)\\SPACE LCD Software V1.0.7\\SPACE LCD Software V1.0.7\\SPACE LCD Software V1.0.7\\ffmpeg.exe";
-    swprintf(out, MAX_PATH, L"%ls\\ffmpeg.exe", g_dir);
-    if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return 1;
-    lstrcpynW(out, space, MAX_PATH);
-    return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
-}
-
-static int IsStill(const wchar_t *f)
-{
-    const wchar_t *e = wcsrchr(f, L'.');
-    return e && (!_wcsicmp(e, L".png") || !_wcsicmp(e, L".jpg") || !_wcsicmp(e, L".jpeg") ||
-                 !_wcsicmp(e, L".bmp") || !_wcsicmp(e, L".webp"));
 }
 
 static int RunHiddenLog(wchar_t *cmd, DWORD *code, const wchar_t *logFile)
@@ -1246,50 +1247,6 @@ static int RunHiddenLog(wchar_t *cmd, DWORD *code, const wchar_t *logFile)
 
 static int RunHidden(wchar_t *cmd, DWORD *code) { return RunHiddenLog(cmd, code, NULL); }
 
-/* GIF: count frames and add up their delays (1/100 s each; 0 or 1 plays as 0.1 s). */
-static int GifInfo(const wchar_t *file, int *frames, int *ms)
-{
-    FILE *f = _wfopen(file, L"rb");
-    unsigned char h[13];
-    int c, delay = 0;
-    *frames = 0; *ms = 0;
-    if (!f) return 0;
-    if (fread(h, 1, 13, f) != 13 || memcmp(h, "GIF8", 4)) { fclose(f); return 0; }
-    if (h[10] & 0x80) fseek(f, 3L << ((h[10] & 7) + 1), SEEK_CUR);           /* global colours */
-    while ((c = fgetc(f)) != EOF && c != 0x3B) {
-        if (c == 0x21) {                                                       /* extension */
-            int label = fgetc(f), n;
-            if (label == 0xF9) {                                               /* frame timing */
-                unsigned char g[6];
-                if (fread(g, 1, 6, f) != 6) break;
-                delay = g[2] | (g[3] << 8);
-                continue;                                                      /* g[5] = terminator */
-            }
-            while ((n = fgetc(f)) > 0) fseek(f, n, SEEK_CUR);
-        }
-        else if (c == 0x2C) {                                                  /* a frame */
-            unsigned char d[9];
-            int n;
-            if (fread(d, 1, 9, f) != 9) break;
-            if (d[8] & 0x80) fseek(f, 3L << ((d[8] & 7) + 1), SEEK_CUR);       /* local colours */
-            fgetc(f);                                                          /* LZW code size */
-            while ((n = fgetc(f)) > 0) fseek(f, n, SEEK_CUR);
-            (*frames)++;
-            *ms += (delay <= 1 ? 10 : delay) * 10;
-            delay = 0;
-        }
-        else break;
-    }
-    fclose(f);
-    return 1;
-}
-
-static int IsGif(const wchar_t *f)
-{
-    const wchar_t *e = wcsrchr(f, L'.');
-    return e && !_wcsicmp(e, L".gif");
-}
-
 /* Animated WebP: RIFF....WEBP then a VP8X chunk whose flags have the animation bit. */
 static int IsAnimatedWebp(const wchar_t *f)
 {
@@ -1302,35 +1259,548 @@ static int IsAnimatedWebp(const wchar_t *f)
     return got == sizeof h && !memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WEBPVP8X", 8) && (h[20] & 0x02);
 }
 
-static int Convert(const wchar_t *in, const wchar_t *out)
+/* ======================================================================== */
+/* Upload: convert with Windows' own decoders (WIC, Media Foundation) and    */
+/* its H.264 encoder, then send the MP4 to the cooler's card. No ffmpeg.     */
+/* ======================================================================== */
+/* GUIDs are spelled out here so the build doesn't depend on which of them a
+   given MinGW's import libraries happen to carry. */
+#define IZ_GUID(n, a, b, c, d0, d1, d2, d3, d4, d5, d6, d7) \
+    static const GUID n = { a, b, c, { d0, d1, d2, d3, d4, d5, d6, d7 } }
+IZ_GUID(IZ_CLSID_WICFactory, 0xcacaf262, 0x9370, 0x4615, 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a);
+IZ_GUID(IZ_IID_WICFactory,   0xec5ec8a9, 0xc395, 0x4314, 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70);
+IZ_GUID(IZ_WIC_BGRA,         0x6fddc324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f);
+IZ_GUID(IZ_MT_MAJOR,         0x48eba18e, 0xf8c9, 0x4687, 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f);
+IZ_GUID(IZ_MT_SUBTYPE,       0xf7e34c9a, 0x42e8, 0x4714, 0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5);
+IZ_GUID(IZ_MT_FRAME_SIZE,    0x1652c33d, 0xd6b2, 0x4012, 0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d);
+IZ_GUID(IZ_MT_FRAME_RATE,    0xc459a2e8, 0x3d2c, 0x4e44, 0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0);
+IZ_GUID(IZ_MT_PAR,           0xc6376a1e, 0x8d0a, 0x4027, 0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6);
+IZ_GUID(IZ_MT_INTERLACE,     0xe2724bb8, 0xe676, 0x4806, 0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd);
+IZ_GUID(IZ_MT_BITRATE,       0x20332624, 0xfb0d, 0x4d9e, 0xbd, 0x0d, 0xcb, 0xf6, 0x78, 0x6c, 0x10, 0x2e);
+IZ_GUID(IZ_MT_STRIDE,        0x644b4e48, 0x1e02, 0x4516, 0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6);
+IZ_GUID(IZ_MT_PROFILE,       0xad76a80b, 0x2d5c, 0x4e0b, 0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36);
+IZ_GUID(IZ_MT_ALL_INDEP,     0xc9173739, 0x5e56, 0x461c, 0xb7, 0x13, 0x46, 0xfb, 0x99, 0x5c, 0xb9, 0x5f);
+IZ_GUID(IZ_VIDEO,            0x73646976, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+IZ_GUID(IZ_H264,             0x34363248, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+IZ_GUID(IZ_RGB32,            0x00000016, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+IZ_GUID(IZ_SR_VIDEOPROC,     0xfb394f3d, 0xccf1, 0x42ee, 0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d);
+IZ_GUID(IZ_SR_ADVVIDEOPROC,  0x0f81da2c, 0xb537, 0x4672, 0xa8, 0xb2, 0xa6, 0x81, 0xb1, 0x73, 0x07, 0xa3);
+IZ_GUID(IZ_IID_2DBUFFER,     0x7dc9d5f9, 0x9ed9, 0x44ec, 0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb);
+
+#define FPS        24
+#define FRAME_100NS (10000000LL / FPS)
+#define STILL_S    5
+#define MAX_S      60
+#define BITRATE    2500000
+
+static IWICImagingFactory *g_wic;
+
+/* ---- the encoder: 480 x 480 BGRA frames in, H.264 MP4 out --------------- */
+typedef struct {
+    IMFSinkWriter *w;
+    DWORD stream;
+    LONGLONG n;                              /* frames written */
+    unsigned char rot[W * H * 4];
+    unsigned long long bsum, bcount;         /* brightness behind the text */
+} Enc;
+
+static int SetVideoType(IMFMediaType *t, const GUID *sub)
 {
-    wchar_t ff[MAX_PATH], cmd[2048], log[MAX_PATH];
-    DWORD code = 1;
-    int still = IsStill(in), loops = 0;
-    wchar_t pre[64];
-    if (!FindFfmpeg(ff)) { Balloon(L"IziTemp", L"ffmpeg.exe not found. Put it next to IziTemp.exe."); return 0; }
-    if (IsGif(in)) {
-        int frames, ms;
-        if (GifInfo(in, &frames, &ms)) {
-            Log("GIF: %d frames, %d ms", frames, ms);
-            if (frames <= 1) still = 1;                         /* a still GIF is a picture */
-            else if (ms > 0 && ms < 5000) loops = (5000 + ms - 1) / ms - 1;   /* at least 5 s */
+    HRESULT hr = IMFMediaType_SetGUID(t, &IZ_MT_MAJOR, &IZ_VIDEO);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(t, &IZ_MT_SUBTYPE, sub);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT64(t, &IZ_MT_FRAME_SIZE, ((UINT64)W << 32) | H);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT64(t, &IZ_MT_FRAME_RATE, ((UINT64)FPS << 32) | 1);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT64(t, &IZ_MT_PAR, ((UINT64)1 << 32) | 1);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(t, &IZ_MT_INTERLACE, 2 /* progressive */);
+    return SUCCEEDED(hr);
+}
+
+static int EncOpen(Enc *e, const wchar_t *path)
+{
+    IMFMediaType *out = NULL, *in = NULL;
+    HRESULT hr;
+    int profile;
+    memset(e, 0, sizeof *e);
+    hr = MFCreateSinkWriterFromURL(path, NULL, NULL, &e->w);
+    if (FAILED(hr)) { Log("Encoder: no sink writer (0x%08lX)", hr); return 0; }
+    /* High profile like the SPACE app's x264 files; Main if this PC's encoder refuses it. */
+    for (profile = 0; profile < 2; profile++) {
+        if (out) { IMFMediaType_Release(out); out = NULL; }
+        if (FAILED(MFCreateMediaType(&out)) || !SetVideoType(out, &IZ_H264)) break;
+        IMFMediaType_SetUINT32(out, &IZ_MT_BITRATE, BITRATE);
+        IMFMediaType_SetUINT32(out, &IZ_MT_PROFILE, profile == 0 ? 100 : 77);
+        hr = IMFSinkWriter_AddStream(e->w, out, &e->stream);
+        if (FAILED(hr)) { Log("Encoder: stream refused (0x%08lX)", hr); continue; }
+        if (FAILED(MFCreateMediaType(&in)) || !SetVideoType(in, &IZ_RGB32)) break;
+        IMFMediaType_SetUINT32(in, &IZ_MT_STRIDE, W * 4);            /* top-down rows */
+        IMFMediaType_SetUINT32(in, &IZ_MT_ALL_INDEP, TRUE);
+        hr = IMFSinkWriter_SetInputMediaType(e->w, e->stream, in, NULL);
+        IMFMediaType_Release(in); in = NULL;
+        if (SUCCEEDED(hr)) break;
+        Log("Encoder: input refused for profile %d (0x%08lX)", profile == 0 ? 100 : 77, hr);
+        /* a stream was added to this writer: start over with a fresh one */
+        IMFSinkWriter_Release(e->w); e->w = NULL;
+        if (FAILED(MFCreateSinkWriterFromURL(path, NULL, NULL, &e->w))) break;
+    }
+    if (out) IMFMediaType_Release(out);
+    if (!e->w || FAILED(hr) || FAILED(hr = IMFSinkWriter_BeginWriting(e->w))) {
+        Log("Encoder: could not start (0x%08lX)", hr);
+        if (e->w) { IMFSinkWriter_Release(e->w); e->w = NULL; }
+        return 0;
+    }
+    return 1;
+}
+
+/* One 480 x 480 top-down BGRA frame. Turned 90 degrees clockwise when the screen is. */
+static int EncFrame(Enc *e, const unsigned char *px)
+{
+    IMFMediaBuffer *buf = NULL;
+    IMFSample *s = NULL;
+    BYTE *p;
+    const unsigned char *src = px;
+    HRESULT hr;
+    int x, y;
+    if (g_rotation & 1) {
+        for (y = 0; y < H; y++)
+            for (x = 0; x < W; x++)
+                memcpy(e->rot + (y * W + x) * 4, px + ((W - 1 - x) * W + y) * 4, 4);
+        src = e->rot;
+    }
+    for (y = 120; y < 390; y++)                 /* the text area, as luma 16-235 */
+        for (x = 20; x < 460; x++) {
+            const unsigned char *q = src + (y * W + x) * 4;
+            e->bsum += 16 + ((66 * q[2] + 129 * q[1] + 25 * q[0] + 128) >> 8);
+            e->bcount++;
+        }
+    hr = MFCreateMemoryBuffer(W * H * 4, &buf);
+    if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(buf, &p, NULL, NULL);
+    if (SUCCEEDED(hr)) {
+        memcpy(p, src, W * H * 4);
+        IMFMediaBuffer_Unlock(buf);
+        hr = IMFMediaBuffer_SetCurrentLength(buf, W * H * 4);
+    }
+    if (SUCCEEDED(hr)) hr = MFCreateSample(&s);
+    if (SUCCEEDED(hr)) hr = IMFSample_AddBuffer(s, buf);
+    if (SUCCEEDED(hr)) hr = IMFSample_SetSampleTime(s, e->n * FRAME_100NS);
+    if (SUCCEEDED(hr)) hr = IMFSample_SetSampleDuration(s, FRAME_100NS);
+    if (SUCCEEDED(hr)) hr = IMFSinkWriter_WriteSample(e->w, e->stream, s);
+    if (s) IMFSample_Release(s);
+    if (buf) IMFMediaBuffer_Release(buf);
+    if (FAILED(hr)) { Log("Encoder: frame %ld failed (0x%08lX)", (long)e->n, hr); return 0; }
+    e->n++;
+    return 1;
+}
+
+static int EncClose(Enc *e)
+{
+    HRESULT hr = E_FAIL;
+    if (!e->w) return 0;
+    if (e->n) hr = IMFSinkWriter_Finalize(e->w);
+    IMFSinkWriter_Release(e->w); e->w = NULL;
+    if (FAILED(hr)) Log("Encoder: finalize failed (0x%08lX)", hr);
+    return SUCCEEDED(hr);
+}
+
+static int EncBrightness(const Enc *e) { return e->bcount ? (int)(e->bsum / e->bcount) : -1; }
+
+/* ---- scaling: fill the round screen (scale up, keep the middle) ---------- */
+/* src: top-down BGRA, opaque. dst: 480 x 480. */
+static int FillScreen(const unsigned char *src, int w, int h, int stride, unsigned char *dst)
+{
+    IWICBitmap *bmp = NULL;
+    IWICBitmapScaler *sc = NULL;
+    WICRect r;
+    double k = (double)W / w > (double)H / h ? (double)W / w : (double)H / h;
+    UINT sw = (UINT)ceil(w * k - 1e-6), sh = (UINT)ceil(h * k - 1e-6);
+    HRESULT hr;
+    if (sw < W) sw = W;
+    if (sh < H) sh = H;
+    hr = IWICImagingFactory_CreateBitmapFromMemory(g_wic, w, h, &IZ_WIC_BGRA, stride, stride * h,
+                                                   (BYTE *)src, &bmp);
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateBitmapScaler(g_wic, &sc);
+    if (SUCCEEDED(hr)) hr = IWICBitmapScaler_Initialize(sc, (IWICBitmapSource *)bmp, sw, sh,
+                                                        WICBitmapInterpolationModeFant);
+    r.X = (sw - W) / 2; r.Y = (sh - H) / 2; r.Width = W; r.Height = H;
+    if (SUCCEEDED(hr)) hr = IWICBitmapScaler_CopyPixels(sc, &r, W * 4, W * H * 4, dst);
+    if (sc) IWICBitmapScaler_Release(sc);
+    if (bmp) IWICBitmap_Release(bmp);
+    return SUCCEEDED(hr);
+}
+
+/* Transparent parts show black, like on the screen. */
+static void OnBlack(unsigned char *px, int n)
+{
+    int i;
+    for (i = 0; i < n; i++, px += 4)
+        if (px[3] != 255) {
+            px[0] = (unsigned char)(px[0] * px[3] / 255);
+            px[1] = (unsigned char)(px[1] * px[3] / 255);
+            px[2] = (unsigned char)(px[2] * px[3] / 255);
+            px[3] = 255;
+        }
+}
+
+/* Any frame source as top-down BGRA. */
+static unsigned char *ReadBGRA(IWICBitmapSource *src, UINT *w, UINT *h)
+{
+    IWICFormatConverter *cv = NULL;
+    unsigned char *px = NULL;
+    HRESULT hr = IWICBitmapSource_GetSize(src, w, h);
+    if (SUCCEEDED(hr) && (*w == 0 || *h == 0 || *w > 16384 || *h > 16384)) hr = E_FAIL;
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateFormatConverter(g_wic, &cv);
+    if (SUCCEEDED(hr)) hr = IWICFormatConverter_Initialize(cv, src, &IZ_WIC_BGRA, WICBitmapDitherTypeNone,
+                                                           NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(hr) && !(px = (unsigned char *)malloc((size_t)*w * *h * 4))) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr)) hr = IWICFormatConverter_CopyPixels(cv, NULL, *w * 4, *w * *h * 4, px);
+    if (cv) IWICFormatConverter_Release(cv);
+    if (FAILED(hr)) { free(px); px = NULL; }
+    return px;
+}
+
+/* ---- pictures and GIFs --------------------------------------------------- */
+static int MetaInt(IWICMetadataQueryReader *q, const wchar_t *name, int def)
+{
+    PROPVARIANT v;
+    int r = def;
+    if (!q) return def;
+    PropVariantInit(&v);
+    if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(q, name, &v))) {
+        if (v.vt == VT_UI1) r = v.bVal;
+        else if (v.vt == VT_UI2) r = v.uiVal;
+        else if (v.vt == VT_UI4) r = (int)v.ulVal;
+        else if (v.vt == VT_BOOL) r = v.boolVal ? 1 : 0;
+    }
+    PropVariantClear(&v);
+    return r;
+}
+
+/* A GIF played on its own canvas: frames drawn in order, with each one's
+   "what happens after me" rule (keep, clear, or restore what was there). */
+typedef struct {
+    IWICBitmapDecoder *dec;
+    UINT count, next;
+    int cw, ch;
+    unsigned char *canvas, *saved;
+    int lastL, lastT, lastW, lastH, lastDisp;
+} Gif;
+
+static void GifClear(Gif *g, int l, int t, int w, int h)
+{
+    int y;
+    for (y = t; y < t + h && y < g->ch; y++)
+        if (l < g->cw)
+            memset(g->canvas + ((size_t)y * g->cw + l) * 4, 0, (size_t)((l + w > g->cw ? g->cw - l : w)) * 4);
+}
+
+static void GifRestart(Gif *g)
+{
+    memset(g->canvas, 0, (size_t)g->cw * g->ch * 4);
+    g->next = 0; g->lastDisp = 0;
+}
+
+/* Draw the next frame; returns its time on screen in ms, 0 when it can't. */
+static int GifStep(Gif *g)
+{
+    IWICBitmapFrameDecode *f = NULL;
+    IWICMetadataQueryReader *q = NULL;
+    unsigned char *px;
+    UINT fw, fh, x, y;
+    int l, t, delay, disp;
+    if (g->lastDisp == 2) GifClear(g, g->lastL, g->lastT, g->lastW, g->lastH);
+    else if (g->lastDisp == 3) memcpy(g->canvas, g->saved, (size_t)g->cw * g->ch * 4);
+    if (FAILED(IWICBitmapDecoder_GetFrame(g->dec, g->next, &f))) return 0;
+    IWICBitmapFrameDecode_GetMetadataQueryReader(f, &q);
+    l = MetaInt(q, L"/imgdesc/Left", 0);
+    t = MetaInt(q, L"/imgdesc/Top", 0);
+    delay = MetaInt(q, L"/grctlext/Delay", 0);
+    disp = MetaInt(q, L"/grctlext/Disposal", 0);
+    if (q) IWICMetadataQueryReader_Release(q);
+    if (disp == 3) memcpy(g->saved, g->canvas, (size_t)g->cw * g->ch * 4);
+    px = ReadBGRA((IWICBitmapSource *)f, &fw, &fh);
+    IWICBitmapFrameDecode_Release(f);
+    if (!px) return 0;
+    for (y = 0; y < fh; y++)
+        for (x = 0; x < fw; x++) {
+            int cx = l + (int)x, cy = t + (int)y;
+            const unsigned char *s = px + ((size_t)y * fw + x) * 4;
+            if (cx >= g->cw || cy >= g->ch || s[3] < 128) continue;   /* GIF: on or off */
+            memcpy(g->canvas + ((size_t)cy * g->cw + cx) * 4, s, 4);
+        }
+    free(px);
+    g->lastL = l; g->lastT = t; g->lastW = (int)fw; g->lastH = (int)fh; g->lastDisp = disp;
+    g->next++;
+    return (delay <= 1 ? 10 : delay) * 10;      /* 1/100 s; 0 or 1 plays as 0.1 s, like browsers */
+}
+
+/* Encode a picture (5 s) or an animated GIF (repeated to at least 5 s, at most 60 s). */
+static int EncodePicture(Enc *e, const wchar_t *in)
+{
+    IWICBitmapDecoder *dec = NULL;
+    IWICMetadataQueryReader *q = NULL;
+    unsigned char *frame;
+    Gif g;
+    UINT count = 0;
+    int ok = 0, n, total = 0, i;
+    memset(&g, 0, sizeof g);
+    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(g_wic, in, NULL, GENERIC_READ,
+                                                            WICDecodeMetadataCacheOnDemand, &dec)))
+        return -1;                                               /* not a picture: try it as a video */
+    if (!(frame = (unsigned char *)malloc(W * H * 4))) { IWICBitmapDecoder_Release(dec); return 0; }
+    IWICBitmapDecoder_GetFrameCount(dec, &count);
+    if (count <= 1) {                                            /* a still picture */
+        IWICBitmapFrameDecode *f = NULL;
+        unsigned char *px;
+        UINT w, h;
+        if (SUCCEEDED(IWICBitmapDecoder_GetFrame(dec, 0, &f))) {
+            px = ReadBGRA((IWICBitmapSource *)f, &w, &h);
+            IWICBitmapFrameDecode_Release(f);
+            if (px) {
+                OnBlack(px, (int)(w * h));
+                if (FillScreen(px, (int)w, (int)h, (int)w * 4, frame)) {
+                    ok = 1;
+                    for (n = 0; n < STILL_S * FPS && ok && !g_quit; n++) ok = EncFrame(e, frame);
+                }
+                free(px);
+            }
+        }
+        IWICBitmapDecoder_Release(dec);
+        free(frame);
+        Log("Picture: %s", ok ? "encoded" : "failed");
+        return ok;
+    }
+    /* Animated (GIF): canvas size from the file's screen descriptor. */
+    g.dec = dec; g.count = count;
+    IWICBitmapDecoder_GetMetadataQueryReader(dec, &q);
+    g.cw = MetaInt(q, L"/logscrdesc/Width", 0);
+    g.ch = MetaInt(q, L"/logscrdesc/Height", 0);
+    if (q) IWICMetadataQueryReader_Release(q);
+    if (g.cw <= 0 || g.ch <= 0) {
+        IWICBitmapFrameDecode *f = NULL;
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(IWICBitmapDecoder_GetFrame(dec, 0, &f))) {
+            IWICBitmapFrameDecode_GetSize(f, &w, &h);
+            IWICBitmapFrameDecode_Release(f);
+        }
+        g.cw = (int)w; g.ch = (int)h;
+    }
+    if (g.cw <= 0 || g.ch <= 0 || g.cw > 8192 || g.ch > 8192) { IWICBitmapDecoder_Release(dec); free(frame); return 0; }
+    g.canvas = (unsigned char *)malloc((size_t)g.cw * g.ch * 4);
+    g.saved = (unsigned char *)malloc((size_t)g.cw * g.ch * 4);
+    if (!g.canvas || !g.saved) goto done;
+
+    /* Length of one pass, then how many passes make at least 5 s. */
+    {
+        IWICBitmapFrameDecode *f;
+        for (i = 0; i < (int)count; i++) {
+            int d = 0;
+            f = NULL;
+            if (SUCCEEDED(IWICBitmapDecoder_GetFrame(dec, i, &f))) {
+                IWICMetadataQueryReader *fq = NULL;
+                IWICBitmapFrameDecode_GetMetadataQueryReader(f, &fq);
+                d = MetaInt(fq, L"/grctlext/Delay", 0);
+                if (fq) IWICMetadataQueryReader_Release(fq);
+                IWICBitmapFrameDecode_Release(f);
+            }
+            total += (d <= 1 ? 10 : d) * 10;
         }
     }
-    if (still) lstrcpyW(pre, L"-loop 1");
-    else if (loops > 0) swprintf(pre, 64, L"-stream_loop %d", loops);
-    else pre[0] = 0;
-    /* Fill the round screen (scale up, crop the middle to 480 x 480). Same encoder
-       settings as the SPACE app: x264, CRF 20, 24 fps, yuv420p, no sound. A picture
-       becomes a 5 s loop; videos are cut at 60 s to keep the card from filling up. */
-    swprintf(cmd, 2048,
-             L"\"%ls\" -y -hide_banner -loglevel warning %ls -i \"%ls\" -t %d -r 24 "
-             L"-vf \"scale=480:480:force_original_aspect_ratio=increase,crop=480:480%ls,format=yuv420p\" "
-             L"-c:v libx264 -crf 20 -an \"%ls\"",
-             ff, pre, in, still ? 5 : 60, (g_rotation & 1) ? L",transpose=1" : L"", out);
-    swprintf(log, MAX_PATH, L"%ls\\ffmpeg.log", g_dir);
-    if (!RunHiddenLog(cmd, &code, log)) return 0;
-    return code == 0;
+    Log("GIF: %u frames, %d ms, %dx%d", count, total, g.cw, g.ch);
+    {
+        int passes = total >= STILL_S * 1000 ? 1 : (STILL_S * 1000 + total - 1) / total;
+        long long length = (long long)total * passes, shownUntil = 0, clock = 0;
+        int frames;
+        unsigned char *flat = (unsigned char *)malloc((size_t)g.cw * g.ch * 4);
+        if (!flat) goto done;
+        if (length > MAX_S * 1000) length = MAX_S * 1000;
+        frames = (int)(length * FPS / 1000);
+        GifRestart(&g);
+        ok = 1;
+        for (n = 0; n < frames && ok && !g_quit; n++) {
+            long long tms = (long long)n * 1000 / FPS;
+            int changed = 0;
+            while (shownUntil <= tms) {                         /* bring the GIF up to time tms */
+                int d;
+                if (g.next >= g.count) GifRestart(&g);
+                d = GifStep(&g);
+                if (!d) { ok = 0; break; }
+                clock += d; shownUntil = clock; changed = 1;
+            }
+            if (!ok) break;
+            if (changed) {
+                memcpy(flat, g.canvas, (size_t)g.cw * g.ch * 4);
+                OnBlack(flat, g.cw * g.ch);
+                if (!FillScreen(flat, g.cw, g.ch, g.cw * 4, frame)) { ok = 0; break; }
+            }
+            ok = EncFrame(e, frame);
+        }
+        free(flat);
+    }
+done:
+    free(g.canvas); free(g.saved); free(frame);
+    IWICBitmapDecoder_Release(dec);
+    Log("GIF: %s", ok ? "encoded" : "failed");
+    return ok;
+}
+
+/* ---- videos (anything Windows can play: MP4, MOV, WMV, AVI, ...) ---------- */
+static int EncodeVideo(Enc *e, const wchar_t *in)
+{
+    IMFAttributes *attr = NULL;
+    IMFSourceReader *rd = NULL;
+    IMFMediaType *t = NULL;
+    unsigned char *cur = NULL, *tmp = NULL;
+    LONGLONG first = -1, lastEnd = 0, maxT = (LONGLONG)MAX_S * 10000000;
+    UINT32 vw = 0, vh = 0;
+    LONG stride = 0;
+    int ok = 1, have = 0, got = 0;
+    HRESULT hr;
+
+    /* Windows 8+: "advanced" processing turns any format into RGB32. The two
+       processing options can't be set together, so try one, then the other. */
+    {
+        int k;
+        hr = E_FAIL;
+        for (k = 0; k < 3 && FAILED(hr); k++) {
+            attr = NULL;
+            if (k < 2 && SUCCEEDED(MFCreateAttributes(&attr, 1)))
+                IMFAttributes_SetUINT32(attr, k == 0 ? &IZ_SR_ADVVIDEOPROC : &IZ_SR_VIDEOPROC, TRUE);
+            hr = MFCreateSourceReaderFromURL(in, attr, &rd);
+            if (attr) IMFAttributes_Release(attr);
+            if (FAILED(hr)) Log("Video: open try %d failed (0x%08lX)", k + 1, hr);
+        }
+    }
+    if (FAILED(hr)) { Log("Video: can't open (0x%08lX)", hr); return 0; }
+    IMFSourceReader_SetStreamSelection(rd, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    IMFSourceReader_SetStreamSelection(rd, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    hr = MFCreateMediaType(&t);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(t, &IZ_MT_MAJOR, &IZ_VIDEO);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(t, &IZ_MT_SUBTYPE, &IZ_RGB32);
+    if (SUCCEEDED(hr)) hr = IMFSourceReader_SetCurrentMediaType(rd, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, t);
+    if (t) { IMFMediaType_Release(t); t = NULL; }
+    if (SUCCEEDED(hr)) hr = IMFSourceReader_GetCurrentMediaType(rd, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &t);
+    if (SUCCEEDED(hr)) {
+        UINT64 fs = 0;
+        UINT32 st = 0;
+        IMFMediaType_GetUINT64(t, &IZ_MT_FRAME_SIZE, &fs);
+        vw = (UINT32)(fs >> 32); vh = (UINT32)fs;
+        if (SUCCEEDED(IMFMediaType_GetUINT32(t, &IZ_MT_STRIDE, &st))) stride = (LONG)st;
+        else stride = (LONG)vw * 4;
+        IMFMediaType_Release(t);
+    }
+    if (FAILED(hr) || !vw || !vh || vw > 8192 || vh > 8192) {
+        Log("Video: no usable picture stream (0x%08lX, %ux%u)", hr, vw, vh);
+        IMFSourceReader_Release(rd);
+        return 0;
+    }
+    Log("Video: %ux%u, stride %ld", vw, vh, (long)stride);
+    cur = (unsigned char *)malloc(W * H * 4);
+    tmp = (unsigned char *)malloc((size_t)vw * vh * 4);
+    if (!cur || !tmp) ok = 0;
+
+    while (ok && !g_quit) {
+        DWORD flags = 0;
+        LONGLONG ts = 0, dur = 0;
+        IMFSample *s = NULL;
+        hr = IMFSourceReader_ReadSample(rd, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, &flags, &ts, &s);
+        if (FAILED(hr)) { Log("Video: read failed (0x%08lX)", hr); if (!got) ok = 0; break; }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {   /* size changed mid-stream */
+            UINT64 fs = 0;
+            UINT32 st = 0;
+            if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(rd, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &t))) {
+                IMFMediaType_GetUINT64(t, &IZ_MT_FRAME_SIZE, &fs);
+                stride = SUCCEEDED(IMFMediaType_GetUINT32(t, &IZ_MT_STRIDE, &st)) ? (LONG)st
+                                                                                  : (LONG)(UINT32)(fs >> 32) * 4;
+                IMFMediaType_Release(t); t = NULL;
+                if ((UINT32)(fs >> 32) && (UINT32)fs &&
+                    ((UINT32)(fs >> 32) != vw || (UINT32)fs != vh)) {
+                    vw = (UINT32)(fs >> 32); vh = (UINT32)fs;
+                    if (vw > 8192 || vh > 8192) { if (s) IMFSample_Release(s); ok = 0; break; }
+                    free(tmp);
+                    if (!(tmp = (unsigned char *)malloc((size_t)vw * vh * 4))) { if (s) IMFSample_Release(s); ok = 0; break; }
+                }
+            }
+        }
+        if (!s) { if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break; continue; }
+        IMFSample_GetSampleDuration(s, &dur);
+        if (dur <= 0) dur = FRAME_100NS;
+        if (first < 0) first = ts;
+        ts -= first;
+        if (ts >= maxT) { IMFSample_Release(s); break; }
+
+        /* Frames before this one get the previous picture. */
+        while (have && e->n * FRAME_100NS < ts && ok) ok = EncFrame(e, cur);
+
+        {   /* copy the decoded picture out, rows top-down */
+            IMFMediaBuffer *b = NULL;
+            IMF2DBuffer *b2 = NULL;
+            BYTE *p = NULL;
+            LONG pitch = 0;
+            DWORD len = 0;
+            UINT32 y;
+            int copied = 0;
+            if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(s, &b))) {
+                if (SUCCEEDED(IMFMediaBuffer_QueryInterface(b, &IZ_IID_2DBUFFER, (void **)&b2))) {
+                    if (SUCCEEDED(IMF2DBuffer_Lock2D(b2, &p, &pitch))) {
+                        for (y = 0; y < vh; y++) memcpy(tmp + (size_t)y * vw * 4, p + (LONGLONG)y * pitch, vw * 4);
+                        IMF2DBuffer_Unlock2D(b2);
+                        copied = 1;
+                    }
+                    IMF2DBuffer_Release(b2);
+                }
+                if (!copied && SUCCEEDED(IMFMediaBuffer_Lock(b, &p, NULL, &len))) {
+                    LONG a = stride < 0 ? -stride : stride;
+                    if (a >= (LONG)vw * 4 && len >= (DWORD)a * vh) {
+                        for (y = 0; y < vh; y++) {
+                            BYTE *row = stride < 0 ? p + (size_t)(vh - 1 - y) * a : p + (size_t)y * a;
+                            memcpy(tmp + (size_t)y * vw * 4, row, vw * 4);
+                        }
+                        copied = 1;
+                    }
+                    IMFMediaBuffer_Unlock(b);
+                }
+                IMFMediaBuffer_Release(b);
+            }
+            IMFSample_Release(s);
+            if (!copied) { Log("Video: can't read a frame"); continue; }
+        }
+        {   /* RGB32 leaves the 4th byte undefined: make it opaque */
+            size_t i, n = (size_t)vw * vh;
+            for (i = 0; i < n; i++) tmp[i * 4 + 3] = 255;
+        }
+        if (!FillScreen(tmp, (int)vw, (int)vh, (int)vw * 4, cur)) { ok = 0; break; }
+        have = 1; got++;
+        lastEnd = ts + dur;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+    }
+    /* Hold the last picture for its own duration (at least one frame). */
+    if (ok && have) {
+        if (lastEnd > maxT) lastEnd = maxT;
+        do ok = EncFrame(e, cur); while (ok && e->n * FRAME_100NS < lastEnd);
+    }
+    Log("Video: %d pictures in, %ld frames out", got, (long)e->n);
+    free(cur); free(tmp);
+    IMFSourceReader_Release(rd);
+    return ok && have;
+}
+
+static int Convert(const wchar_t *in, const wchar_t *out, int *bright)
+{
+    Enc *e = (Enc *)malloc(sizeof(Enc));
+    int r, ok;
+    *bright = -1;
+    if (!e) return 0;
+    if (!g_wic && FAILED(CoCreateInstance(&IZ_CLSID_WICFactory, NULL, CLSCTX_INPROC_SERVER,
+                                          &IZ_IID_WICFactory, (void **)&g_wic))) {
+        Log("No WIC"); free(e); return 0;
+    }
+    if (!EncOpen(e, out)) { free(e); return 0; }
+    r = EncodePicture(e, in);
+    if (r < 0) r = EncodeVideo(e, in);
+    ok = EncClose(e) && r > 0;
+    if (ok) *bright = EncBrightness(e);
+    free(e);
+    if (!ok) DeleteFileW(out);
+    return ok;
 }
 
 /* Cooler file name: ASCII letters, digits, - and _, plus a time stamp, .mp4 */
@@ -1361,29 +1831,6 @@ static int WaitReply(char *reply, int size, DWORD ms)
     return 0;
 }
 
-/* Average brightness of the text area over every frame of the converted video. */
-static int MeasureBrightness(const wchar_t *mp4)
-{
-    wchar_t ff[MAX_PATH], cmd[2048], raw[MAX_PATH];
-    DWORD code = 1, got = 0, i;
-    HANDLE f;
-    unsigned char buf[65536];
-    unsigned long long sum = 0, n = 0;
-    if (!FindFfmpeg(ff)) return -1;
-    swprintf(raw, MAX_PATH, L"%ls\\bright.raw", g_dir);
-    swprintf(cmd, 2048, L"\"%ls\" -y -v error -i \"%ls\" "
-             L"-vf \"crop=440:270:20:120,scale=1:1:flags=area,format=gray\" -f rawvideo \"%ls\"",
-             ff, mp4, raw);
-    if (!RunHidden(cmd, &code) || code != 0) return -1;
-    f = CreateFileW(raw, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return -1;
-    while (ReadFile(f, buf, sizeof buf, &got, NULL) && got)
-        for (i = 0; i < got; i++) { sum += buf[i]; n++; }
-    CloseHandle(f);
-    DeleteFileW(raw);
-    return n ? (int)(sum / n) : -1;
-}
-
 static void DoUpload(void)
 {
     wchar_t file[MAX_PATH], tmp[MAX_PATH], mp4[MAX_PATH], msg[300];
@@ -1391,6 +1838,7 @@ static void DoUpload(void)
     unsigned char *data = NULL, *blocks = NULL, hdr[250];
     DWORD size = 0, nblocks, i, len;
     HANDLE f;
+    int bright = -1;
 
     lstrcpynW(file, g_uploadFile, MAX_PATH);
     SetStatus(L"Converting...");
@@ -1398,10 +1846,18 @@ static void DoUpload(void)
     swprintf(mp4, MAX_PATH, L"%ls\\upload.mp4", g_dir);
     DeleteFileW(mp4);
     if (IsAnimatedWebp(file)) {
-        Balloon(L"IziTemp", L"Animated WebP is not supported by the converter. Use the GIF or MP4 version of it.");
+        Balloon(L"IziTemp", L"Animated WebP is not supported by Windows. Use the GIF or MP4 version of it.");
         return;
     }
-    if (!Convert(file, mp4)) { Balloon(L"IziTemp", L"Could not convert this file."); return; }
+    MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    {
+        int okc = Convert(file, mp4, &bright);
+        MFShutdown();
+        if (!okc) {
+            Balloon(L"IziTemp", L"Could not convert this file. Windows can't read it, or it has no picture.");
+            return;
+        }
+    }
 
     {
         DWORD err = 0;
@@ -1420,14 +1876,13 @@ static void DoUpload(void)
             CloseHandle(f);
         }
         if (!data || !size) {
-            swprintf(msg, 300, L"Could not read the converted video (error %lu, size %lu). See ffmpeg.log in the IziTemp folder.",
+            swprintf(msg, 300, L"Could not read the converted video (error %lu, size %lu). See izitemp.log in the IziTemp folder.",
                      err, size);
             Balloon(L"IziTemp", msg);
             free(data); return;
         }
     }
     {
-        int bright = MeasureBrightness(mp4);
         Log("Brightness behind the text: %d", bright);
         DeleteFileW(mp4);
         CoolerName(file, name, sizeof name);
@@ -1439,12 +1894,15 @@ static void DoUpload(void)
             swprintf(val, 16, L"%d", bright);
             WritePrivateProfileStringW(L"Brightness", key, val, g_ini);
         }
+        lstrcpynA(g_lastName, name, sizeof g_lastName);
+        g_lastBright = bright;
         {
             wchar_t key[128];
             int k;
             for (k = 0; name[k] && k < 127; k++) key[k] = (wchar_t)(unsigned char)name[k];
             key[k] = 0;
             WritePrivateProfileStringW(L"Turned", key, (g_rotation & 1) ? L"1" : L"0", g_ini);
+            WritePrivateProfileStringW(NULL, NULL, NULL, g_ini);          /* flush to disk now */
         }
     }
     snprintf(path, sizeof path, "/mnt/SDCARD/video/%s", name);
