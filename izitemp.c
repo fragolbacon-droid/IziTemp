@@ -231,6 +231,8 @@ static int ScreenLevel(void) { return g_screenOn ? g_brightness : 0; }
 /* Returns 1 when the cooler answered the hello (it is booted and listening). */
 static int g_helloStuck;              /* last hello couldn't be sent (USB link jammed) */
 
+static int g_videoNext;               /* a video will be started: keep the screen dark until it's complete */
+
 static int Handshake(void)
 {
     char reply[1100];
@@ -241,17 +243,22 @@ static int Handshake(void)
         GetCommTimeouts(g_port, &to);
         quick = to; quick.WriteTotalTimeoutConstant = 2000;
         SetCommTimeouts(g_port, &quick);
+        /* Opening the port wakes the cooler, which lights its old picture: go dark
+           first thing, before even the hello (ignored if it isn't listening yet). */
+        if (g_videoNext) { SendCmd(0x7B, 1, 0, -1); Sleep(30); }
         sent = SendCmd(0x01, 1, 0xC5, 0xD3);
         SetCommTimeouts(g_port, &to);
         g_helloStuck = !sent;
         if (!sent) { Log("Hello: could not be sent"); return 0; }
     }
     ReadReply(reply, sizeof reply);
-    Log("Hello: %s", reply[0] ? reply : "(no answer)");
-    if (!strstr(reply, "chs")) return 0;
+    if (!strstr(reply, "chs")) return 0;     /* still starting: Connect logs it once */
+    Log("Hello: %s", reply);
+    if (g_videoNext) { SendCmd(0x7B, 1, 0, -1); Sleep(60); }   /* dark before stopping: no frozen frame */
     SendCmd(0x79, 1, -1, -1);      Sleep(200);
     SendCmd(0x96, 1, -1, -1);      ReadReply(reply, sizeof reply);
-    SendCmd(0x7B, 1, ScreenLevel(), -1); Sleep(60);    /* brightness */
+    /* brightness; kept dark when a video is about to start (lit once it's complete) */
+    SendCmd(0x7B, 1, g_videoNext ? 0 : ScreenLevel(), -1); Sleep(60);
     {   /* config: [13] = image flip, the cooler's own 180-degree turn */
         unsigned char hdr[250];
         memset(hdr, 0, sizeof hdr);
@@ -265,14 +272,15 @@ static int Handshake(void)
 }
 
 /* Sent before every full picture (static C8 or video overlay CA). */
-static void PrepFull(void)
+static void PrepFullAt(int level)
 {
     unsigned char fill[250];
     SendCmd(0x86, 1, -1, -1);      Sleep(25);
     memset(fill, 0x2C, sizeof fill);
     WriteAll(fill, sizeof fill);   Sleep(20);
-    SendCmd(0x7B, 1, ScreenLevel(), -1); Sleep(110);
+    SendCmd(0x7B, 1, level, -1);   Sleep(110);
 }
+static void PrepFull(void) { PrepFullAt(ScreenLevel()); }
 
 /* ======================================================================== */
 /* Frame buffers: B, G, R, A per pixel                                       */
@@ -290,7 +298,7 @@ static int            g_textDarkLevel = 80;   /* "black" text grey level (DarkTe
 static unsigned char  g_isText[W * H];
 static int            g_textDark;          /* 1 = black text (bright video behind it) */
 static HFONT          g_fontCpuName, g_fontGpuName;   /* name labels, shrunk to fit */
-static HFONT          g_fontNum, g_fontLabel, g_fontDeg, g_fontWatt, g_fontNum1, g_fontNum2;
+static HFONT          g_fontNum, g_fontLabel, g_fontDeg, g_fontWatt, g_fontNum1, g_fontNum2, g_fontDeg1, g_fontDeg2;
 static int            g_layout = 2;        /* 1 = temperatures, 2 = temperatures + power */
 static int            g_showNames;         /* "9950X3D / RTX 5090" instead of "CPU / GPU" */
 static wchar_t        g_cpuName[40] = L"CPU", g_gpuName[40] = L"GPU";
@@ -630,20 +638,24 @@ static void DrawReadings(int cpu, int gpu, int cpuW, int gpuW, int dx, int dy)
 {
     const wchar_t *l1 = g_showNames ? g_cpuName : L"CPU", *l2 = g_showNames ? g_gpuName : L"GPU";
     int c1 = 147 + dx, c2 = 333 + dx;
-    DrawLabel(l1, g_showNames && g_fontCpuName ? g_fontCpuName : g_fontLabel, c1, 148 + dy, COL_LABEL);
-    DrawLabel(l2, g_showNames && g_fontGpuName ? g_fontGpuName : g_fontLabel, c2, 148 + dy, COL_LABEL);
+    /* Layout 2: names a bit higher above the temperatures, the whole block centred. */
+    int ly = g_layout == 1 ? 148 : 133;
+    DrawLabel(l1, g_showNames && g_fontCpuName ? g_fontCpuName : g_fontLabel, c1, ly + dy, COL_LABEL);
+    DrawLabel(l2, g_showNames && g_fontGpuName ? g_fontGpuName : g_fontLabel, c2, ly + dy, COL_LABEL);
     if (g_layout == 1) {
         g_fontNum = g_fontNum1;
+        g_fontDeg = g_fontDeg1;
         DrawTemp(cpu, c1, 302 + dy, 54);
         DrawTemp(gpu, c2, 302 + dy, 54);
     }
     else {
         wchar_t w[16];
         g_fontNum = g_fontNum2;
-        DrawTemp(cpu, c1, 290 + dy, 48);
-        DrawTemp(gpu, c2, 290 + dy, 48);
-        if (cpuW >= 0) { swprintf(w, 16, L"%d W", cpuW); DrawLabel(w, g_fontWatt, c1, 306 + dy, COL_LABEL); }
-        if (gpuW >= 0) { swprintf(w, 16, L"%d W", gpuW); DrawLabel(w, g_fontWatt, c2, 306 + dy, COL_LABEL); }
+        g_fontDeg = g_fontDeg2;
+        DrawTemp(cpu, c1, 263 + dy, 40);
+        DrawTemp(gpu, c2, 263 + dy, 40);
+        if (cpuW >= 0) { swprintf(w, 16, L"%d W", cpuW); DrawLabel(w, g_fontWatt, c1, 279 + dy, COL_LABEL); }
+        if (gpuW >= 0) { swprintf(w, 16, L"%d W", gpuW); DrawLabel(w, g_fontWatt, c2, 279 + dy, COL_LABEL); }
     }
 }
 
@@ -798,12 +810,15 @@ static int InitDraw(void)
     /* Thin (regular weight) temperatures: bigger in layout 1, which has no watts. */
     g_fontNum1 = CreateFontW(-126, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
-    g_fontNum2 = CreateFontW(-112, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+    g_fontNum2 = CreateFontW(-92, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
     g_fontNum = g_fontNum2;
-    g_fontDeg = CreateFontW(-48, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
-    g_fontWatt = CreateFontW(-54, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+    g_fontDeg1 = CreateFontW(-48, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
+    g_fontDeg2 = CreateFontW(-40, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
+    g_fontDeg = g_fontDeg2;
+    g_fontWatt = CreateFontW(-66, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
     g_fontLabel = CreateFontW(-34, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                               CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
@@ -1138,6 +1153,7 @@ static NOTIFYICONDATAW  g_nid;
 static UINT             g_taskbarCreated;
 static volatile LONG    g_quit, g_reconnect, g_uploadPending, g_brightPending;
 static volatile LONG    g_ending, g_endDone;      /* Windows is restarting / shutting down */
+static volatile LONG g_quitting;     /* Exit chosen in the tray menu */
 static wchar_t          g_uploadFile[MAX_PATH];
 static volatile int     g_curCpu = -1, g_curGpu = -1;
 static wchar_t          g_balloonTitle[64], g_balloonText[256];
@@ -1177,18 +1193,82 @@ static int g_playing, g_overlayFresh;
 static int   g_lastFail;
 static DWORD g_openErr;
 
+/* The cooler has a small always-on WCH chip (USB VID_1A86&PID_CA21, its own COM port).
+   When the cooler is powered down it is gone from USB; the hello sent to that chip
+   powers it up again, as the SPACE app does. */
+static DWORD g_wokeAt;               /* when the power chip was last told to wake the cooler */
+
+static int WakeCooler(void)
+{
+    HKEY usb, dev, inst, params;
+    char devName[256], instName[256], com[32] = "", path[64];
+    DWORD i, j, n, w;
+    HANDLE h;
+    DCB dcb;
+    unsigned char hello[250];
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\USB", 0, KEY_READ, &usb) != ERROR_SUCCESS)
+        return 0;
+    for (i = 0; !com[0]; i++) {
+        n = sizeof devName;
+        if (RegEnumKeyExA(usb, i, devName, &n, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        if (_strnicmp(devName, "VID_1A86&PID_CA21", 17) != 0) continue;
+        if (RegOpenKeyExA(usb, devName, 0, KEY_READ, &dev) != ERROR_SUCCESS) continue;
+        for (j = 0; !com[0]; j++) {
+            n = sizeof instName;
+            if (RegEnumKeyExA(dev, j, instName, &n, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+            if (RegOpenKeyExA(dev, instName, 0, KEY_READ, &inst) != ERROR_SUCCESS) continue;
+            if (RegOpenKeyExA(inst, "Device Parameters", 0, KEY_READ, &params) == ERROR_SUCCESS) {
+                DWORD type, len = sizeof com;
+                if (RegQueryValueExA(params, "PortName", NULL, &type, (BYTE *)com, &len) != ERROR_SUCCESS ||
+                    type != REG_SZ || _strnicmp(com, "COM", 3) != 0) com[0] = 0;
+                RegCloseKey(params);
+            }
+            RegCloseKey(inst);
+        }
+        RegCloseKey(dev);
+    }
+    RegCloseKey(usb);
+    if (!com[0]) { Log("Wake: no power chip found"); return 0; }
+    snprintf(path, sizeof path, "\\\\.\\%s", com);
+    h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) { Log("Wake: cannot open %s (error %lu)", com, GetLastError()); return 0; }
+    memset(&dcb, 0, sizeof dcb);
+    dcb.DCBlength = sizeof dcb;
+    GetCommState(h, &dcb);
+    dcb.BaudRate = 115200; dcb.ByteSize = 8; dcb.Parity = NOPARITY; dcb.StopBits = ONESTOPBIT;
+    dcb.fBinary = TRUE; dcb.fDtrControl = DTR_CONTROL_ENABLE; dcb.fRtsControl = RTS_CONTROL_ENABLE;
+    SetCommState(h, &dcb);
+    memset(hello, 0, sizeof hello);
+    hello[0] = 0x01; hello[1] = 0xEF; hello[2] = 0x69; hello[6] = 1; hello[10] = 0xC5; hello[11] = 0xD3;
+    w = 0;
+    WriteFile(h, hello, sizeof hello, &w, NULL);
+    Sleep(200);
+    CloseHandle(h);
+    Log("Wake: hello sent to the power chip on %s", com);
+    g_wokeAt = GetTickCount();
+    return w == sizeof hello;
+}
+
 static int Connect(void)
 {
     char com[32];
     int lastFail = g_lastFail;
     if (!FindPort(com, sizeof com)) { if (lastFail != 1) Log("Cooler not found in the registry"); g_lastFail = 1; return 0; }
     if (!OpenPort(com)) {
+        static DWORD lastWake;
         g_openErr = GetLastError();
         if (lastFail != 2) Log("Cannot open %s (error %lu: cooler still starting, or another program has it)", com, g_openErr);
+        /* Not on USB at all: powered down. Wake it, at most every 20 s (it takes a few
+           seconds to start). */
+        if (g_openErr == ERROR_FILE_NOT_FOUND && (!lastWake || GetTickCount() - lastWake > 20000)) {
+            WakeCooler();
+            lastWake = GetTickCount();
+        }
         g_lastFail = 2; return 0;
     }
     /* After a power-on the port appears before the cooler's software is up: only go on
        once it answers the hello. */
+    g_videoNext = !g_black;
     if (!Handshake()) { if (lastFail != 3) Log("Cooler on %s does not answer yet", com); g_lastFail = 3; return 0; }
     g_lastFail = 0;
     Log("Connected on %s", com);
@@ -1199,19 +1279,38 @@ static int Connect(void)
         else PickVideo();
     }
     if (g_video[0]) {
-        /* As recorded: 82, wait, hello again (the cooler can take up to ~20 s), play. */
+        /* Play straight away (the player was just stopped). Only if the cooler
+           refuses, restart its player (82) - that takes ~3 s and flashes the
+           screen, because the player lights it itself when it comes back. */
         char reply[1100];
-        int tries;
-        SendCmd(0x82, 1, -1, -1);
-        Nap(2000);
-        for (tries = 0; tries < 15 && !g_quit; tries++) {
-            PurgeComm(g_port, PURGE_RXCLEAR);
-            SendCmd(0x01, 1, 0xC5, 0xD3);
-            ReadReply(reply, sizeof reply);
-            if (strstr(reply, "chs")) break;
-            Nap(1500);
+        int tries, direct;
+        DWORD t0 = GetTickCount();
+        /* Starting a video lights the screen for a moment before its first frame,
+           showing whatever is still in the cooler's picture memory. Put a black
+           picture with the values there first (screen still dark), so that
+           moment shows nothing old. */
+        g_playing = 0;
+        /* No picture before the video: the cooler starts fresh (it was powered down),
+           and a picture here (with the numbers) is what flashed when the player lit up. */
+        SendCmd(0x7B, 1, 0, -1);
+        direct = StartVideo();
+        if (direct) Log("Video started without a player restart");
+        else {
+            Log("Direct start refused: restarting the player");
+            SendCmd(0x82, 1, -1, -1);
+            Nap(300);
+            for (tries = 0; tries < 80 && !g_quit; tries++) {
+                PurgeComm(g_port, PURGE_RXCLEAR);
+                SendCmd(0x01, 1, 0xC5, 0xD3);
+                ReadReply(reply, sizeof reply);
+                SendCmd(0x7B, 1, 0, -1);         /* the player lights the screen when it comes back */
+                if (strstr(reply, "chs")) break;
+                Nap(300);
+            }
+            Log("Player restart took %lu ms (%d checks)", GetTickCount() - t0, tries + 1);
         }
-        if (g_video[0] && StartVideo()) {
+        if (g_video[0] && (direct || StartVideo())) {
+            SendCmd(0x7B, 1, 0, -1);             /* starting the video may light it too */
             g_playing = 1;
             UpdateTextColor();
             Log("Text colour: %s (brightness %d, mode %d)", g_textDark ? "black" : "white",
@@ -1220,7 +1319,8 @@ static int Connect(void)
             if (!SendOverlayFull()) { Log("Overlay failed"); return 0; }
             g_overlayFresh = 1;
             Sleep(300);                          /* the SPACE app waits ~0.3 s here */
-            Log("Showing video with temperatures");
+            SendCmd(0x7B, 1, ScreenLevel(), -1); /* everything is in place: light up */
+            Log("Showing video with temperatures (%lu ms after connecting)", GetTickCount() - t0);
             return 1;
         }
     }
@@ -1229,6 +1329,7 @@ static int Connect(void)
     Render(ReadCpuTemp(), ReadGpuTemp());
     PrepFull();
     if (!SendFull()) { Log("Picture failed"); return 0; }
+    SendCmd(0x7B, 1, ScreenLevel(), -1);     /* may still be dark from a video attempt */
     Log("Showing black background with temperatures");
     return 1;
 }
@@ -2062,8 +2163,16 @@ static DWORD WINAPI Worker(LPVOID unused)
            IziTemp starts again and its hello sets the brightness back. */
         if (g_ending) {
             if (!g_endDone) {
-                if (g_port != INVALID_HANDLE_VALUE) SendCmd(0x7B, 1, 0, -1);
-                Log("Windows is ending the session: screen off");
+                if (g_port != INVALID_HANDLE_VALUE) {
+                    /* Dark, then power the cooler down like the SPACE app ("Shutdown pwr",
+                       0x83): next time it starts fresh, without its old frame. IziTemp
+                       wakes it again through its power chip. */
+                    SendCmd(0x7B, 1, 0, -1);  Sleep(60);
+                    SendCmd(0x83, 1, -1, -1); Sleep(100);
+                    SendCmd(0x79, 1, -1, -1);
+                    g_playing = 0;
+                }
+                Log(g_quitting ? "Exit: screen off" : "Windows is ending the session: screen off");
                 InterlockedExchange(&g_endDone, 1);
             }
             Sleep(200);
@@ -2085,7 +2194,7 @@ static DWORD WINAPI Worker(LPVOID unused)
             if (!Connect()) {
                 DWORD now = GetTickCount();
                 ClosePort();
-                if (g_lastFail == 1) failSince = 0;
+                if (g_lastFail == 1 || (g_lastFail == 2 && g_openErr == ERROR_FILE_NOT_FOUND)) failSince = 0;
                 else {
                     if (!failSince) failSince = now;
                     if ((now - failSince > 15000 || (g_lastFail == 2 && g_openErr == ERROR_GEN_FAILURE) ||
@@ -2099,7 +2208,9 @@ static DWORD WINAPI Worker(LPVOID unused)
                         continue;
                     }
                 }
-                Nap(3000);
+                /* Just woken: it boots in a few seconds, so check often to connect
+                   the moment it's up. Otherwise every 3 s. */
+                Nap(g_wokeAt && GetTickCount() - g_wokeAt < 30000 ? 250 : 3000);
                 continue;
             }
             failSince = 0;
@@ -2538,7 +2649,14 @@ static void ShowMenu(void)
     case ID_SETTINGS: OpenSettings(); break;
     case ID_UPLOAD:   PickUpload(); break;
     case ID_SCREEN:   SetScreen(!g_screenOn, 0); break;
-    case ID_EXIT:     PostMessageW(g_wnd, WM_CLOSE, 0, 0); break;
+    case ID_EXIT: {   /* dark screen first (same as at shutdown), then quit */
+        DWORD t0 = GetTickCount();
+        InterlockedExchange(&g_quitting, 1);
+        InterlockedExchange(&g_ending, 1);
+        while (!g_endDone && GetTickCount() - t0 < 2000) Sleep(20);
+        PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+        break;
+    }
     }
     PostMessageW(g_wnd, WM_NULL, 0, 0);
     DestroyMenu(m);
