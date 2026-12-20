@@ -4,6 +4,8 @@ A tiny tray app that shows your CPU and GPU temperatures and power on the
 **ID-COOLING SPACE LCD** screen, over your own picture or video. It replaces
 SPACE LCD Software.
 
+<img width="380" alt="IziTemp settings window" src="https://github.com/user-attachments/assets/e57424ba-6b6d-417e-8f66-7a05b8c27865" />
+
 - Your own picture, GIF or video as the background
 - Temperatures, or temperatures + watts, with optional hardware names and arcs
 - Brightness, rotation, screen on/off from the tray
