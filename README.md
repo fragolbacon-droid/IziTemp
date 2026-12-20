@@ -8,7 +8,7 @@ A tiny tray app that shows your **CPU and GPU temperatures** (and power) on the 
 - Optional hardware names (e.g. `9950X3D` / `RTX 5090`) and thin temperature arcs on the edge
 - Text colour picked automatically for bright or dark videos
 - Brightness, screen off/on (double-click the tray icon), rotation in 90° steps
-- Screen goes dark when Windows restarts or shuts down, and comes back at login
+- Cooler switches off on Exit and when Windows shuts down, and starts again cleanly at login (no leftover frame from last time)
 - Written in plain C, about 150 KB, no installer, no runtime
 
 > Not affiliated with ID-COOLING. "SPACE" and "ID-COOLING" are their trademarks; they are named here only to say which hardware this works with.
