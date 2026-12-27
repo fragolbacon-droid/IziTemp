@@ -223,6 +223,10 @@ static int SendUpdate(const unsigned char *payload, DWORD len)
 
 /* The official app's startup handshake, as recorded. */
 static int g_showArcs;                /* thin temperature arcs on the edge */
+static int g_showPump;                /* pump speed under the readings, via PawnIO */
+static int g_pumpFan = 1;             /* which fan input of the board's chip is the pump (1-6) */
+static volatile LONG g_pumpRpm = -1;
+static int g_measuring;               /* DrawReadings is drawing the centring template */
 static int g_rotation;                /* 0-3: 0, 90, 180, 270 degrees clockwise */
 static int g_brightness = 91;         /* 0-100, the SPACE app's slider (0x7B) */
 static int g_screenOn = 1;
@@ -298,7 +302,7 @@ static int            g_textDarkLevel = 80;   /* "black" text grey level (DarkTe
 static unsigned char  g_isText[W * H];
 static int            g_textDark;          /* 1 = black text (bright video behind it) */
 static HFONT          g_fontCpuName, g_fontGpuName;   /* name labels, shrunk to fit */
-static HFONT          g_fontNum, g_fontLabel, g_fontDeg, g_fontWatt, g_fontNum1, g_fontNum2, g_fontDeg1, g_fontDeg2;
+static HFONT          g_fontNum, g_fontLabel, g_fontDeg, g_fontWatt, g_fontNum1, g_fontNum2, g_fontDeg1, g_fontDeg2, g_fontPump;
 static int            g_layout = 2;        /* 1 = temperatures, 2 = temperatures + power */
 static int            g_showNames;         /* "9950X3D / RTX 5090" instead of "CPU / GPU" */
 static wchar_t        g_cpuName[40] = L"CPU", g_gpuName[40] = L"GPU";
@@ -385,6 +389,47 @@ static int SendPathCmd(unsigned char cmd, int flag, const char *path)
     return WriteAll(hdr, sizeof hdr);
 }
 
+/* Delete your own uploaded videos from the cooler's card (never the built-in SPACE_xx
+   files), except `keep` (a file name, or NULL). Each upload gets a new name, so without
+   this the card slowly fills up until uploads are refused. 0x66 is the SPACE app's
+   delete. */
+static void DeleteOldVideos(const char *keep)
+{
+    static char list[32768];
+    char *p, *q, name[128], path[200], reply[1100];
+    int got = 0, n, deleted = 0;
+    PurgeComm(g_port, PURGE_RXCLEAR);
+    if (!SendPathCmd(0x65, 0, "/mnt/SDCARD/video/")) return;
+    while (got < (int)sizeof list - 1 && (n = ReadReply(list + got, (int)sizeof list - got)) > 0) {
+        int k;
+        for (k = 0; k < n; k++) if (!list[got + k]) list[got + k] = ' ';
+        got += n;
+    }
+    list[got] = 0;
+    p = strstr(list, "file:");
+    if (!p) return;
+    p += 5;
+    for (;;) {
+        while (*p == ' ') p++;
+        q = p;
+        while (*q && *q != '/' && *q != ' ') q++;
+        if (q == p) break;
+        if (q - p < 120) {
+            memcpy(name, p, q - p); name[q - p] = 0;
+            if (_strnicmp(name, "SPACE_", 6) != 0 && (!keep || _stricmp(name, keep) != 0)) {
+                snprintf(path, sizeof path, "/mnt/SDCARD/video/%s", name);
+                PurgeComm(g_port, PURGE_RXCLEAR);
+                SendPathCmd(0x66, 0, path);
+                Sleep(150);
+                ReadReply(reply, sizeof reply);
+                deleted++;
+            }
+        }
+        p = *q == '/' ? q + 1 : q;
+    }
+    if (deleted) Log("Removed %d old video(s) from the cooler", deleted);
+}
+
 /* If no video was named, use the newest-looking file of your own in /mnt/SDCARD/video/
    (anything that is not one of the built-in SPACE_xx.mp4 files). */
 static void PickVideo(void)
@@ -431,7 +476,7 @@ static int StartVideo(void)
 static int InNumberBox(int x, int y)
 {
     if (g_rotation & 1) { int t = x; x = y; y = W - 1 - t; }   /* frame is turned 90 */
-    if (y < 120 || y > 390) return 0;
+    if (y < 100 || y > 400) return 0;
     return x >= 20 && x <= 460;
 }
 
@@ -630,7 +675,7 @@ static void DrawLabel(const wchar_t *s, HFONT font, int cx, int top, const int c
     SetTextColor(g_dc, RGB(c[0], c[1], c[2]));
     SetBkMode(g_dc, TRANSPARENT);
     rc.left = cx - 150; rc.right = cx + 150; rc.top = top; rc.bottom = top + 200;
-    DrawTextW(g_dc, s, -1, &rc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(g_dc, s, -1, &rc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
 }
 
 /* Layout 1: labels + big temperatures. Layout 2: labels + temperatures + watts. */
@@ -638,7 +683,9 @@ static void DrawReadings(int cpu, int gpu, int cpuW, int gpuW, int dx, int dy)
 {
     const wchar_t *l1 = g_showNames ? g_cpuName : L"CPU", *l2 = g_showNames ? g_gpuName : L"GPU";
     int c1 = 147 + dx, c2 = 333 + dx;
-    /* Layout 2: names a bit higher above the temperatures, the whole block centred. */
+    /* Layout 2: names a bit higher above the temperatures, the whole block centred;
+       the pump line goes under the watts (the centring below takes it in). */
+    int pump = g_showPump ? (g_measuring ? 8888 : (int)g_pumpRpm) : -1;
     int ly = g_layout == 1 ? 148 : 133;
     DrawLabel(l1, g_showNames && g_fontCpuName ? g_fontCpuName : g_fontLabel, c1, ly + dy, COL_LABEL);
     DrawLabel(l2, g_showNames && g_fontGpuName ? g_fontGpuName : g_fontLabel, c2, ly + dy, COL_LABEL);
@@ -647,6 +694,11 @@ static void DrawReadings(int cpu, int gpu, int cpuW, int gpuW, int dx, int dy)
         g_fontDeg = g_fontDeg1;
         DrawTemp(cpu, c1, 302 + dy, 54);
         DrawTemp(gpu, c2, 302 + dy, 54);
+        if (pump >= 0) {
+            wchar_t p[32];
+            swprintf(p, 32, L"%d RPM", pump);
+            DrawLabel(p, g_fontPump, 240 + dx, 320 + dy, COL_LABEL);
+        }
     }
     else {
         wchar_t w[16];
@@ -656,6 +708,11 @@ static void DrawReadings(int cpu, int gpu, int cpuW, int gpuW, int dx, int dy)
         DrawTemp(gpu, c2, 263 + dy, 40);
         if (cpuW >= 0) { swprintf(w, 16, L"%d W", cpuW); DrawLabel(w, g_fontWatt, c1, 279 + dy, COL_LABEL); }
         if (gpuW >= 0) { swprintf(w, 16, L"%d W", gpuW); DrawLabel(w, g_fontWatt, c2, 279 + dy, COL_LABEL); }
+        if (pump >= 0) {
+            wchar_t p[32];
+            swprintf(p, 32, L"%d RPM", pump);
+            DrawLabel(p, g_fontPump, 240 + dx, 356 + dy, COL_LABEL);
+        }
     }
 }
 
@@ -700,7 +757,9 @@ static void Render(int cpu, int gpu)
     if (g_layoutDirty) {
         int x, y, x0 = W, y0 = H, x1 = -1, y1 = -1;
         InterlockedExchange(&g_layoutDirty, 0);
+        g_measuring = 1;
         DrawReadings(88, 88, 888, 888, 0, 0);
+        g_measuring = 0;
         GdiFlush();
         for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
             const unsigned char *p = g_fb + (y * W + x) * 4;
@@ -820,6 +879,8 @@ static int InitDraw(void)
     g_fontDeg = g_fontDeg2;
     g_fontWatt = CreateFontW(-66, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
+    g_fontPump = CreateFontW(-56, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
     g_fontLabel = CreateFontW(-34, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                               CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift");
     return 1;
@@ -935,6 +996,150 @@ static int ReadGpuPower(void)
     unsigned int mw = 0;
     if (!g_gpu || !g_nvmlPower || g_nvmlPower(g_gpu, &mw) != 0) return -1;
     return (int)((mw + 500) / 1000);
+}
+
+/* ======================================================================== */
+/* Pump / fan speeds: the board's Super I/O chip, read through the PawnIO driver
+   and its signed LpcIO module (built into the exe as a resource). Read-only use:
+   only the chip's configuration and its fan counters are read. */
+typedef HRESULT (WINAPI *PioOpenFn)(HANDLE *);
+typedef HRESULT (WINAPI *PioLoadFn)(HANDLE, const unsigned char *, SIZE_T);
+typedef HRESULT (WINAPI *PioExecFn)(HANDLE, const char *, const ULONG64 *, SIZE_T, ULONG64 *, SIZE_T, SIZE_T *);
+typedef HRESULT (WINAPI *PioCloseFn)(HANDLE);
+static PioOpenFn  g_pioOpen;
+static PioLoadFn  g_pioLoad;
+static PioExecFn  g_pioExec;
+static PioCloseFn g_pioClose;
+static int        g_pioState;            /* 0 not tried, 1 ready, -1 PawnIO missing, -2 other error */
+static HANDLE     g_isaMutex;            /* shared with other monitoring tools */
+
+/* One PawnIO handle per chip: the module keeps the chip's slot and the ports it may
+   use (found once, while the chip is in configuration mode) per handle. */
+typedef struct { HANDLE h; unsigned id; unsigned base; } SioChip;
+static SioChip g_sio[2];
+static int     g_nsio;
+
+static int PioOut(HANDLE h, unsigned port, unsigned val)
+{
+    ULONG64 in[2] = { port, val };
+    SIZE_T n = 0;
+    return SUCCEEDED(g_pioExec(h, "ioctl_pio_outb", in, 2, NULL, 0, &n));
+}
+static int PioIn(HANDLE h, unsigned port)
+{
+    ULONG64 in[1] = { port }, out[1] = { 0 };
+    SIZE_T n = 0;
+    if (FAILED(g_pioExec(h, "ioctl_pio_inb", in, 1, out, 1, &n))) return -1;
+    return (int)(out[0] & 0xFF);
+}
+static int SioIn(HANDLE h, unsigned reg)
+{
+    ULONG64 in[1] = { reg }, out[1] = { 0 };
+    SIZE_T n = 0;
+    if (FAILED(g_pioExec(h, "ioctl_superio_inb", in, 1, out, 1, &n))) return -1;
+    return (int)(out[0] & 0xFF);
+}
+static int SioOut(HANDLE h, unsigned reg, unsigned val)
+{
+    ULONG64 in[2] = { reg, val };
+    SIZE_T n = 0;
+    return SUCCEEDED(g_pioExec(h, "ioctl_superio_outb", in, 2, NULL, 0, &n));
+}
+static int IsaLock(void)
+{
+    if (!g_isaMutex) g_isaMutex = CreateMutexW(NULL, FALSE, L"Global\\Access_ISABUS.HTP.Method");
+    if (!g_isaMutex) return 1;
+    return WaitForSingleObject(g_isaMutex, 200) != WAIT_TIMEOUT;
+}
+static void IsaUnlock(void) { if (g_isaMutex) ReleaseMutex(g_isaMutex); }
+
+/* Load PawnIO and the LpcIO module, find ITE chips at 0x2E and 0x4E. */
+static int InitFanSensor(void)
+{
+    HMODULE lib;
+    HRSRC r;
+    HGLOBAL g;
+    const unsigned char *mod;
+    DWORD modSize;
+    int slot;
+    if (g_pioState) return g_pioState == 1;
+    lib = LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll");
+    if (!lib) lib = LoadLibraryW(L"PawnIOLib.dll");
+    if (!lib) { g_pioState = -1; Log("Fans: PawnIO is not installed"); return 0; }
+    g_pioOpen  = (PioOpenFn)(void (*)(void))GetProcAddress(lib, "pawnio_open");
+    g_pioLoad  = (PioLoadFn)(void (*)(void))GetProcAddress(lib, "pawnio_load");
+    g_pioExec  = (PioExecFn)(void (*)(void))GetProcAddress(lib, "pawnio_execute");
+    g_pioClose = (PioCloseFn)(void (*)(void))GetProcAddress(lib, "pawnio_close");
+    r = FindResourceW(NULL, MAKEINTRESOURCEW(2), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
+    g = r ? LoadResource(NULL, r) : NULL;
+    if (!g_pioOpen || !g_pioLoad || !g_pioExec || !g_pioClose || !g) {
+        g_pioState = -2; Log("Fans: PawnIO library or module incomplete"); return 0;
+    }
+    mod = (const unsigned char *)LockResource(g);
+    modSize = SizeofResource(NULL, r);
+    if (!IsaLock()) Log("Fans: chip busy");
+    for (slot = 0; slot < 2; slot++) {
+        ULONG64 in[1] = { (ULONG64)slot };
+        SIZE_T n = 0;
+        unsigned idx = slot ? 0x4E : 0x2E, id, base;
+        HANDLE h = NULL;
+        HRESULT hr = g_pioOpen(&h);
+        if (FAILED(hr)) { Log("Fans: cannot open the PawnIO driver (%08lX)", (unsigned long)hr); g_pioState = -1; break; }
+        hr = g_pioLoad(h, mod, modSize);
+        if (FAILED(hr)) { Log("Fans: PawnIO refused the LpcIO module (%08lX)", (unsigned long)hr); g_pioClose(h); break; }
+        if (FAILED(g_pioExec(h, "ioctl_select_slot", in, 1, NULL, 0, &n))) { g_pioClose(h); continue; }
+        /* ITE configuration mode */
+        PioOut(h, idx, 0x87); PioOut(h, idx, 0x01); PioOut(h, idx, 0x55); PioOut(h, idx, slot ? 0xAA : 0x55);
+        id = ((unsigned)SioIn(h, 0x20) << 8) | (unsigned)(SioIn(h, 0x21) & 0xFF);
+        if ((id >> 8) != 0x86 && (id >> 8) != 0x87) {
+            Log("Fans: no ITE chip at %X (id %04X)", idx, id);
+            g_pioClose(h);
+            continue;
+        }
+        SioOut(h, 0x07, 0x04);                    /* environment controller */
+        base = ((unsigned)SioIn(h, 0x60) << 8) | (unsigned)(SioIn(h, 0x61) & 0xFF);
+        g_pioExec(h, "ioctl_find_bars", NULL, 0, NULL, 0, &n);
+        SioOut(h, 0x02, 0x02);                    /* leave configuration mode */
+        Log("Fans: ITE %04X at %X, monitor at %X", id, idx, base);
+        if (base && base != 0xFFFF && g_nsio < 2) {
+            g_sio[g_nsio].h = h; g_sio[g_nsio].id = id; g_sio[g_nsio].base = base; g_nsio++;
+        } else g_pioClose(h);
+    }
+    IsaUnlock();
+    if (g_pioState != -1) g_pioState = g_nsio ? 1 : -2;
+    return g_nsio > 0;
+}
+
+/* RPM of fan input i (0..5) on chip c, 0 if stopped / not connected, -1 on error. */
+static int ReadFanRpm(int c, int i)
+{
+    static const unsigned char lo[6] = { 0x0D, 0x0E, 0x0F, 0x80, 0x82, 0x4C };
+    static const unsigned char hi[6] = { 0x18, 0x19, 0x1A, 0x81, 0x83, 0x4D };
+    unsigned base, count;
+    HANDLE h;
+    int a, b;
+    if (g_pioState != 1 || c >= g_nsio || i < 0 || i > 5) return -1;
+    base = g_sio[c].base; h = g_sio[c].h;
+    if (!IsaLock()) return -1;
+    PioOut(h, base + 5, lo[i]); a = PioIn(h, base + 6);
+    PioOut(h, base + 5, hi[i]); b = PioIn(h, base + 6);
+    IsaUnlock();
+    if (a < 0 || b < 0) return -1;
+    count = (unsigned)a | ((unsigned)b << 8);
+    if (count == 0 || count >= 0xFFFF) return 0;
+    return (int)(1350000u / (count * 2u));
+}
+
+/* Test: log every fan input once. */
+static void LogAllFans(void)
+{
+    int c, i;
+    for (c = 0; c < g_nsio; c++) {
+        char line[200];
+        int len = snprintf(line, sizeof line, "Fans on %04X:", g_sio[c].id);
+        for (i = 0; i < 6; i++) len += snprintf(line + len, sizeof line - len, "  %d: %d rpm", i + 1, ReadFanRpm(c, i));
+        Log("%s", line);
+    }
 }
 
 /* CPU package power: Windows' own RAPL counter, "\Energy Meter(RAPL_Package0_PKG)\Power"
@@ -1055,6 +1260,9 @@ static void LoadSettings(void)
     g_showArcs = GetPrivateProfileIntW(L"IziTemp", L"Arcs", 0, g_ini) != 0;
     g_rotation = GetPrivateProfileIntW(L"IziTemp", L"Rotation", 0, g_ini) & 3;
     g_showNames = GetPrivateProfileIntW(L"IziTemp", L"ShowNames", 0, g_ini) != 0;
+    g_showPump = GetPrivateProfileIntW(L"IziTemp", L"ShowPump", 0, g_ini) != 0;
+    g_pumpFan = GetPrivateProfileIntW(L"IziTemp", L"PumpInput", 1, g_ini);
+    if (g_pumpFan < 1 || g_pumpFan > 6) g_pumpFan = 1;
     g_textMode = GetPrivateProfileIntW(L"IziTemp", L"TextColor", 0, g_ini);
     if (g_textMode < 0 || g_textMode > 2) g_textMode = 0;
     /* The cooler seems to treat very dark overlay colours as see-through, so "black"
@@ -1087,6 +1295,12 @@ static void SaveSettings(void)
     swprintf(buf, 128, L"%d", g_rotation);
     WritePrivateProfileStringW(L"IziTemp", L"Rotation", buf, g_ini);
     WritePrivateProfileStringW(L"IziTemp", L"ShowNames", g_showNames ? L"1" : L"0", g_ini);
+    WritePrivateProfileStringW(L"IziTemp", L"ShowPump", g_showPump ? L"1" : L"0", g_ini);
+    {
+        wchar_t v[8];
+        swprintf(v, 8, L"%d", g_pumpFan);
+        WritePrivateProfileStringW(L"IziTemp", L"PumpInput", v, g_ini);
+    }
     swprintf(buf, 128, L"%d", g_textMode);
     WritePrivateProfileStringW(L"IziTemp", L"TextColor", buf, g_ini);
     swprintf(buf, 128, L"%d", g_tempEveryMs / 1000);
@@ -2037,6 +2251,7 @@ static void DoUpload(void)
     SendCmd(0x01, 1, 0xC5, 0xD3);  WaitReply(reply, sizeof reply, 2000);
     SendCmd(0x79, 1, -1, -1);      Sleep(200);
     SendCmd(0x96, 1, -1, -1);      WaitReply(reply, sizeof reply, 2000);
+    DeleteOldVideos(g_wantVideo[0] ? g_wantVideo : NULL);    /* room on the card */
 
     len = (DWORD)strlen(path);
     memset(hdr, 0, sizeof hdr);
@@ -2049,6 +2264,7 @@ static void DoUpload(void)
     PurgeComm(g_port, PURGE_RXCLEAR);
     WriteAll(hdr, sizeof hdr);
     if (!WaitReply(reply, sizeof reply, 5000) || !strstr(reply, "create_success")) {
+        Log("Upload: the cooler did not accept the file (%s)", reply[0] ? reply : "no answer");
         Balloon(L"IziTemp", L"The cooler did not accept the file.");
         free(data); ClosePort(); return;
     }
@@ -2082,9 +2298,11 @@ static void DoUpload(void)
     SendPathCmd(0x6E, 0, path);
     WaitReply(reply, sizeof reply, 3000);
     if ((DWORD)atol(reply) != size) {
+        Log("Upload: size check failed (%s on the cooler, %lu sent)", reply[0] ? reply : "no answer", size);
         Balloon(L"IziTemp", L"Upload failed (size check). Try again.");
         ClosePort(); return;
     }
+    DeleteOldVideos(name);                        /* only the new one stays */
 
     lstrcpynA(g_wantVideo, name, sizeof g_wantVideo);
     g_black = 0;
@@ -2149,6 +2367,7 @@ static DWORD WINAPI Worker(LPVOID unused)
     if (!InitDraw()) return 0;
     haveCpu = InitCpuSensor();
     haveGpu = InitGpuSensor();
+    if (g_showPump && InitFanSensor()) LogAllFans();
     LoadHardwareNames();
     Log("Hardware: %ls / %ls", g_cpuName, g_gpuName);
     Log("CPU sensor %s, GPU sensor %s, CPU power %s", haveCpu ? "OK" : "not ready",
@@ -2231,6 +2450,10 @@ static DWORD WINAPI Worker(LPVOID unused)
         gpu = ReadGpuTemp();
         g_cpuW = ReadCpuPower();
         g_gpuW = ReadGpuPower();
+        if (g_showPump && g_pioState == 1) {
+            int r = ReadFanRpm(0, g_pumpFan - 1);
+            InterlockedExchange(&g_pumpRpm, r >= 0 ? (r + 5) / 10 * 10 : -1);   /* steps of 10 */
+        }
         Render(cpu, gpu);
         if (Poll(reply, sizeof reply) < 0) { Log("Write failed, reconnecting"); ClosePort(); continue; }
         /* A cooler that stops answering (power loss, reboot) gets a fresh connection. */
@@ -2247,9 +2470,12 @@ static DWORD WINAPI Worker(LPVOID unused)
                startup, which always comes out complete. Small updates leave holes in
                digits that change shape. */
             static int shownCpu = -1000, shownGpu = -1000, shownCW = -1000, shownGW = -1000, shownLayout = -1;
+            static int shownPump = -1000;
             int cw = (g_layout == 2) ? g_cpuW : 0, gw = (g_layout == 2) ? g_gpuW : 0;
+            int pr = g_showPump ? (int)g_pumpRpm : -1;
             if (g_overlayFresh) {                     /* Connect just sent this frame */
                 shownCpu = cpu; shownGpu = gpu; shownCW = cw; shownGW = gw; shownLayout = g_layout;
+                shownPump = pr;
                 g_overlayFresh = 0;
             }
             /* Limits, to keep the cooler's work (and any writes to its card) low:
@@ -2257,13 +2483,14 @@ static DWORD WINAPI Worker(LPVOID unused)
             static DWORD lastFull;
             DWORD since = GetTickCount() - lastFull;
             int tempChanged = cpu != shownCpu || gpu != shownGpu || g_layout != shownLayout;
-            int wattChanged = cw != shownCW || gw != shownGW;
+            int wattChanged = cw != shownCW || gw != shownGW || pr != shownPump;
             if (strstr(reply, "needReSend") &&
                 ((tempChanged && since >= (DWORD)g_tempEveryMs) || (wattChanged && since >= (DWORD)g_wattEveryMs))) {
                 lastFull = GetTickCount();
                 if (!SendOverlayFull()) { ClosePort(); continue; }
-                Log("Full overlay: CPU %d GPU %d, %d W / %d W", cpu, gpu, cw, gw);
+                Log("Full overlay: CPU %d GPU %d, %d W / %d W, pump %d", cpu, gpu, cw, gw, pr);
                 shownCpu = cpu; shownGpu = gpu; shownCW = cw; shownGW = gw; shownLayout = g_layout;
+                shownPump = pr;
                 Nap(300);
             }
             else if (!strstr(reply, "needReSend")) { /* still busy with the overlay: wait */ }
@@ -2357,6 +2584,28 @@ static void SetStartAtLogin(int on)
     if (code != 0) Balloon(L"IziTemp", L"Could not create the start-at-login task.");
 }
 
+/* Start IziTemp again in about a minute, through the login task when there is one
+   (administrator rights without a prompt), else directly. Used when an installer
+   closes it. The waiting is done by a hidden cmd, which holds none of our files. */
+static void RelaunchLater(void)
+{
+    static wchar_t cmd[MAX_PATH + 200];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    if (TaskExists())
+        lstrcpyW(cmd, L"cmd.exe /c ping -n 61 127.0.0.1 >nul & schtasks.exe /Run /TN IziTemp");
+    else
+        swprintf(cmd, MAX_PATH + 200, L"cmd.exe /c ping -n 61 127.0.0.1 >nul & start \"\" \"%ls\"", g_exe);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 /* ======================================================================== */
 /* Tray                                                                      */
 /* ======================================================================== */
@@ -2423,7 +2672,7 @@ static void PickUpload(void)
 /* ======================================================================== */
 enum { IZ_BRIGHT = 300, IZ_BRIGHTVAL, IZ_ROTATE, IZ_LAYOUT1, IZ_LAYOUT2, IZ_NAMES, IZ_ARCS, IZ_TEXT,
        IZ_BGVIDEO, IZ_BGBLACK, IZ_TEMPREF, IZ_TEMPVAL, IZ_WATTREF, IZ_WATTVAL, IZ_WARN, IZ_TURNNOTE,
-       IZ_LOGIN, IZ_UPLOAD, IZ_CLOSE };
+       IZ_LOGIN, IZ_UPLOAD, IZ_CLOSE, IZ_PUMP, IZ_PUMPIN };
 
 static HWND  g_settings;
 static HFONT g_uiFont;
@@ -2450,6 +2699,21 @@ static void SettingsRefreshTexts(HWND w)
     SetDlgItemTextW(w, IZ_WATTVAL, t);
     ShowWindow(GetDlgItem(w, IZ_WARN), fast ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(w, IZ_TURNNOTE), VideoNeedsReupload() ? SW_SHOW : SW_HIDE);
+}
+
+/* The fan inputs with their current speed, so the pump is easy to recognise. */
+static void FillPumpInputs(HWND c)
+{
+    int i;
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < 6; i++) {
+        wchar_t t[48];
+        int r = g_pioState == 1 ? ReadFanRpm(0, i) : -1;
+        if (r > 0) swprintf(t, 48, L"Input %d (%d rpm)", i + 1, r);
+        else swprintf(t, 48, L"Input %d", i + 1);
+        SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)t);
+    }
+    SendMessageW(c, CB_SETCURSEL, g_pumpFan - 1, 0);
 }
 
 static void SettingsBuild(HWND w)
@@ -2480,7 +2744,12 @@ static void SettingsBuild(HWND w)
     CheckDlgButton(w, IZ_NAMES, g_showNames ? BST_CHECKED : BST_UNCHECKED);
     Ctl(w, L"BUTTON", L"Show temperature arcs", BS_AUTOCHECKBOX | WS_TABSTOP, 16, y + 24, 340, 22, IZ_ARCS);
     CheckDlgButton(w, IZ_ARCS, g_showArcs ? BST_CHECKED : BST_UNCHECKED);
-    y += 58;
+    Ctl(w, L"BUTTON", L"Show pump speed", BS_AUTOCHECKBOX | WS_TABSTOP, 16, y + 48, 200, 22, IZ_PUMP);
+    CheckDlgButton(w, IZ_PUMP, g_showPump ? BST_CHECKED : BST_UNCHECKED);
+    c = Ctl(w, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 220, y + 46, 140, 200, IZ_PUMPIN);
+    FillPumpInputs(c);
+    EnableWindow(c, g_showPump);
+    y += 84;
 
     Ctl(w, L"STATIC", L"Text colour", 0, 16, y + 4, 120, 20, 0);
     c = Ctl(w, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 160, y, 200, 200, IZ_TEXT);
@@ -2565,6 +2834,33 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
             g_layout = id == IZ_LAYOUT1 ? 1 : 2; SaveSettings(); InterlockedExchange(&g_layoutDirty, 1); break;
         case IZ_NAMES: g_showNames = on; SaveSettings(); InterlockedExchange(&g_layoutDirty, 1); break;
         case IZ_ARCS:  g_showArcs = on;  SaveSettings(); InterlockedExchange(&g_layoutDirty, 1); break;
+        case IZ_PUMP:
+            if (on) {
+                if (g_pioState == -1) g_pioState = 0;      /* PawnIO may have been installed since */
+                if (!InitFanSensor()) {
+                    CheckDlgButton(w, IZ_PUMP, BST_UNCHECKED);
+                    if (g_pioState == -1)
+                        MessageBoxW(w, L"Pump speed needs the PawnIO driver.\n\n"
+                                       L"Install it from https://pawnio.eu, then turn this option on again.",
+                                    L"IziTemp", MB_OK | MB_ICONWARNING);
+                    else
+                        MessageBoxW(w, L"IziTemp could not read the fan speeds on this motherboard.",
+                                    L"IziTemp", MB_OK | MB_ICONWARNING);
+                    break;
+                }
+                FillPumpInputs(GetDlgItem(w, IZ_PUMPIN));
+            }
+            g_showPump = on;
+            EnableWindow(GetDlgItem(w, IZ_PUMPIN), on);
+            SaveSettings(); InterlockedExchange(&g_layoutDirty, 1);
+            break;
+        case IZ_PUMPIN:
+            if (code == CBN_SELCHANGE) {
+                g_pumpFan = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0) + 1;
+                if (g_pumpFan < 1 || g_pumpFan > 6) g_pumpFan = 1;
+                SaveSettings(); InterlockedExchange(&g_layoutDirty, 1);
+            }
+            break;
         case IZ_BGVIDEO: case IZ_BGBLACK: {
             int black = id == IZ_BGBLACK;
             if (black != g_black) { g_black = black; SaveSettings(); InterlockedExchange(&g_reconnect, 1); }
@@ -2617,7 +2913,7 @@ static void OpenSettings(void)
     if (!g_uiFont)
         g_uiFont = CreateFontW(-MulDiv(9, g_dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    r.left = 0; r.top = 0; r.right = S(380); r.bottom = S(622);
+    r.left = 0; r.top = 0; r.right = S(380); r.bottom = S(648);
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_settings = CreateWindowExW(0, L"IziTempSettings", L"IziTemp settings",
                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -2683,6 +2979,17 @@ static LRESULT CALLBACK WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     case WM_QUERYENDSESSION:
     case WM_ENDSESSION: {
         DWORD t0 = GetTickCount();
+        /* Not Windows going down, but an installer (e.g. an NVIDIA driver update, which
+           replaces the GPU sensor library) asking running programs to close. Close, leave
+           the cooler as it is, and come back by ourselves a minute later. */
+        if ((lp & ENDSESSION_CLOSEAPP) && !GetSystemMetrics(0x2000 /* SM_SHUTTINGDOWN */)) {
+            if (msg == WM_ENDSESSION && wp) {
+                Log("An installer asked IziTemp to close (driver update?): back in about a minute");
+                RelaunchLater();
+                ExitProcess(1);
+            }
+            return msg == WM_QUERYENDSESSION ? TRUE : 0;
+        }
         if (msg == WM_ENDSESSION && !wp) {              /* shutdown was cancelled */
             InterlockedExchange(&g_ending, 0); InterlockedExchange(&g_endDone, 0);
             InterlockedExchange(&g_brightPending, 1);  /* light it up again */
